@@ -536,11 +536,12 @@ async function handleConsultar(req, res, parsed) {
 // (DPS), só que pro evento, não um corpo solto.
 //
 // cMotivo (TSCodJustCanc) só tem 3 valores no schema: 1=Erro na Emissão,
-// 2=Serviço não Prestado, 9=Outros. Fixo em '1' — cobre o caso real que motivou
+// 2=Serviço não Prestado, 9=Outros. Default '1' — cobre o caso real que motivou
 // este fix (código de tributação errado) e a maioria dos cancelamentos por engano
-// de digitação. Se um dia precisar distinguir "serviço não prestado" de verdade,
-// vira parâmetro vindo da UI; não adicionando essa complexidade sem necessidade.
-function montarPedRegEvento({ chaveAcesso, cnpjAutor, xMotivo, tpAmb }) {
+// de digitação. Exposto como parâmetro (não constante interna) pra UI poder
+// oferecer o seletor no futuro sem precisar tocar aqui de novo (achado do
+// code-reviewer ao portar este fix pra RJ).
+function montarPedRegEvento({ chaveAcesso, cnpjAutor, xMotivo, tpAmb, cMotivo = '1' }) {
   const chaveLimpa = (chaveAcesso || '').replace(/\D/g, '');
   if (chaveLimpa.length !== 50) {
     throw new Error(`chaveAcesso inválida: esperado 50 dígitos, recebido ${chaveLimpa.length}.`);
@@ -555,7 +556,6 @@ function montarPedRegEvento({ chaveAcesso, cnpjAutor, xMotivo, tpAmb }) {
   }
 
   const TIPO_EVENTO = '101101'; // cancelamento
-  const CMOTIVO      = '1';      // Erro na Emissão — ver comentário acima
   const dhEvento     = agora_br();
   // Id (TSIdPedRegEvt): "PRE" + chave(50) + tipoEvento(6) = 59 chars, padrão PRE[0-9]{56}
   const idPedReg = `PRE${chaveLimpa}${TIPO_EVENTO}`;
@@ -571,7 +571,7 @@ function montarPedRegEvento({ chaveAcesso, cnpjAutor, xMotivo, tpAmb }) {
         `<chNFSe>${chaveLimpa}</chNFSe>` +
         `<e101101>` +
           `<xDesc>Cancelamento de NFS-e</xDesc>` +
-          `<cMotivo>${CMOTIVO}</cMotivo>` +
+          `<cMotivo>${cMotivo}</cMotivo>` +
           `<xMotivo>${xmlEsc(motivo)}</xMotivo>` +
         `</e101101>` +
       `</infPedReg>` +
@@ -638,7 +638,7 @@ async function handleCancelar(req, res) {
     if (!cert) return respJson(res, 400, { ok: false, erro: 'Certificado digital não configurado.' });
 
     const cfgEmpresa = lerConfigEmpresa();
-    const cnpjAutor   = (cfgEmpresa['cfg-cnpj'] || '').replace(/\D/g, '');
+    const cnpjAutor   = (cfgEmpresa['cfg-cnpj'] || config?.cnpj || '').replace(/\D/g, '');
     if (cnpjAutor.length !== 14) {
       return respJson(res, 400, { ok: false, erro: 'CNPJ da empresa não configurado. Acesse Configurações e preencha o CNPJ.' });
     }
