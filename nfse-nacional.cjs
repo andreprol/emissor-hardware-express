@@ -525,6 +525,104 @@ async function handleConsultar(req, res, parsed) {
   }
 }
 
+// ── T9b: montarPedRegEvento ────────────────────────────────────────────────
+//
+// Evento de cancelamento (pedRegEvento/e101101), confirmado contra o XSD oficial
+// (tiposEventos_v1.01.xsd) e a biblioteca de referência nfse-php (mesma API SEFIN):
+// https://github.com/pedrocasado/nfse-php — pedRegEvento > infPedReg > e101101.
+// Até 24/11/2026 esta função não existia: handleCancelar mandava um JSON inventado
+// ({tpEvento,xJust}) direto pro SEFIN, que sempre rejeitava com 500 genérico
+// ("An error has occurred.") — a API exige o mesmo padrão XML assinado da emissão
+// (DPS), só que pro evento, não um corpo solto.
+//
+// cMotivo (TSCodJustCanc) só tem 3 valores no schema: 1=Erro na Emissão,
+// 2=Serviço não Prestado, 9=Outros. Fixo em '1' — cobre o caso real que motivou
+// este fix (código de tributação errado) e a maioria dos cancelamentos por engano
+// de digitação. Se um dia precisar distinguir "serviço não prestado" de verdade,
+// vira parâmetro vindo da UI; não adicionando essa complexidade sem necessidade.
+function montarPedRegEvento({ chaveAcesso, cnpjAutor, xMotivo, tpAmb }) {
+  const chaveLimpa = (chaveAcesso || '').replace(/\D/g, '');
+  if (chaveLimpa.length !== 50) {
+    throw new Error(`chaveAcesso inválida: esperado 50 dígitos, recebido ${chaveLimpa.length}.`);
+  }
+  const cnpjLimpo = (cnpjAutor || '').replace(/\D/g, '');
+  if (cnpjLimpo.length !== 14) {
+    throw new Error('CNPJ do autor do evento inválido ou não configurado.');
+  }
+  const motivo = (xMotivo || '').trim();
+  if (motivo.length < 15 || motivo.length > 255) {
+    throw new Error('xMotivo deve ter entre 15 e 255 caracteres (TSMotivo).');
+  }
+
+  const TIPO_EVENTO = '101101'; // cancelamento
+  const CMOTIVO      = '1';      // Erro na Emissão — ver comentário acima
+  const dhEvento     = agora_br();
+  // Id (TSIdPedRegEvt): "PRE" + chave(50) + tipoEvento(6) = 59 chars, padrão PRE[0-9]{56}
+  const idPedReg = `PRE${chaveLimpa}${TIPO_EVENTO}`;
+
+  const xml =
+    `<?xml version="1.0" encoding="UTF-8"?>` +
+    `<pedRegEvento xmlns="${NS_NFSE}" versao="1.01">` +
+      `<infPedReg Id="${idPedReg}">` +
+        `<tpAmb>${tpAmb}</tpAmb>` +
+        `<verAplic>1.01</verAplic>` +
+        `<dhEvento>${dhEvento}</dhEvento>` +
+        `<CNPJAutor>${cnpjLimpo}</CNPJAutor>` +
+        `<chNFSe>${chaveLimpa}</chNFSe>` +
+        `<e101101>` +
+          `<xDesc>Cancelamento de NFS-e</xDesc>` +
+          `<cMotivo>${CMOTIVO}</cMotivo>` +
+          `<xMotivo>${xmlEsc(motivo)}</xMotivo>` +
+        `</e101101>` +
+      `</infPedReg>` +
+    `</pedRegEvento>`;
+
+  return { xml, idPedReg };
+}
+
+// ── T9c: assinarEvento ───────────────────────────────────────────────────────
+// Mesmo algoritmo já comprovado em produção pro DPS (assinarDPS) — RSA-SHA1 +
+// C14N 1.0 — só troca o Id assinado e a raiz onde a <Signature> é anexada
+// (pedRegEvento em vez de DPS; infPedReg em vez de infDPS).
+async function assinarEvento(xmlStr, idPedReg, keyPem, certPem) {
+  const sig = new SignedXml({
+    privateKey:  keyPem,
+    publicCert:  certPem,
+    signatureAlgorithm:       'http://www.w3.org/2000/09/xmldsig#rsa-sha1',
+    canonicalizationAlgorithm: 'http://www.w3.org/TR/2001/REC-xml-c14n-20010315',
+  });
+
+  sig.addReference({
+    xpath:           `//*[@Id='${idPedReg}']`,
+    transforms:      [
+      'http://www.w3.org/2000/09/xmldsig#enveloped-signature',
+      'http://www.w3.org/TR/2001/REC-xml-c14n-20010315',
+    ],
+    digestAlgorithm: 'http://www.w3.org/2000/09/xmldsig#sha1',
+    uri:             `#${idPedReg}`,
+    isEmptyUri:      false,
+  });
+
+  await sig.computeSignature(xmlStr, {
+    prefix:   '',
+    location: {
+      reference: `//*[local-name()='pedRegEvento']`,
+      action:    'append',
+    },
+  });
+
+  return sig.getSignedXml();
+}
+
+// Monta, assina e comprime o evento de cancelamento — isolado do handler HTTP
+// pra handleCancelar ficar só com a orquestração (ler corpo, chamar SEFIN, mapear
+// resposta), não com a lógica de montagem do XML (achado do code-reviewer).
+async function prepararEventoCancelamentoAssinado({ chaveAcesso, cnpjAutor, xMotivo, tpAmb, cert }) {
+  const { xml, idPedReg } = montarPedRegEvento({ chaveAcesso, cnpjAutor, xMotivo, tpAmb });
+  const xmlAssinado = await assinarEvento(xml, idPedReg, cert.keyPem, cert.certPem);
+  return gzipBase64(xmlAssinado);
+}
+
 // ── T10: handleCancelar ──────────────────────────────────────────────────────
 
 async function handleCancelar(req, res) {
@@ -539,17 +637,33 @@ async function handleCancelar(req, res) {
     const cert = certLoader();
     if (!cert) return respJson(res, 400, { ok: false, erro: 'Certificado digital não configurado.' });
 
+    const cfgEmpresa = lerConfigEmpresa();
+    const cnpjAutor   = (cfgEmpresa['cfg-cnpj'] || '').replace(/\D/g, '');
+    if (cnpjAutor.length !== 14) {
+      return respJson(res, 400, { ok: false, erro: 'CNPJ da empresa não configurado. Acesse Configurações e preencha o CNPJ.' });
+    }
+
     const ambiente  = (config?.ambiente || '').toLowerCase().includes('produ') ? 'producao' : 'homologacao';
+    const tpAmb     = ambiente === 'producao' ? 1 : 2;
     const sefinHost = ambiente === 'producao' ? SEFIN_PROD_HOST : SEFIN_HOM_HOST;
     const reqPath   = `${SEFIN_PATH}/${encodeURIComponent(chaveAcesso)}/eventos`;
 
     console.log(`[NFSe Nacional cancelar] ${chaveAcesso.slice(0, 12)}... em ${ambiente}`);
 
+    let pedidoRegistroEventoXmlGZipB64;
+    try {
+      pedidoRegistroEventoXmlGZipB64 = await prepararEventoCancelamentoAssinado({
+        chaveAcesso, cnpjAutor, xMotivo: justificativa.trim(), tpAmb, cert,
+      });
+    } catch (err) {
+      return respJson(res, 400, { ok: false, erro: `Erro ao gerar evento de cancelamento: ${err.message}` });
+    }
+
     const { status, body } = await mtlsRequest({
       host:       sefinHost,
       reqPath,
       method:     'POST',
-      bodyObj:    { tpEvento: '1', xJust: justificativa.trim() },
+      bodyObj:    { pedidoRegistroEventoXmlGZipB64 },
       certPem:    cert.certPem,
       keyPem:     cert.keyPem,
     });
@@ -660,5 +774,5 @@ function extrairErro(body) {
 
 module.exports = {
   handleEmitir, handleConsultar, handleCancelar, handleBaixarXml, handleBaixarPdf,
-  montarDPS, CNAE_PARA_CTN, // exportados só pra teste (test #3 do gate de risco)
+  montarDPS, CNAE_PARA_CTN, montarPedRegEvento, // exportados só pra teste (test #3 do gate de risco)
 };
